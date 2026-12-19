@@ -374,7 +374,10 @@
     arrow('cogG', cogForArrow, 74, 'cogline');
     arrow('driftG', d.dir, 92, 'driftline');
     arrow('cmpCogArrow', cogForArrow, 80, 'cogline');
-    if (el('cmpHull')) el('cmpHull').setAttribute('transform', 'rotate(' + (hdgForArrow === null ? 0 : hdgForArrow) + ' 110 110)');
+    if (el('cmpHull')) {
+      el('cmpHull').setAttribute('transform', 'rotate(' + (hdgForArrow === null ? 0 : hdgForArrow) + ' 110 110)');
+      el('cmpHull').setAttribute('opacity', hdgForArrow === null ? '0' : '1');
+    }
     el('cmpHdg').textContent = d.heading === null ? '—' : Math.round(d.heading) + '°';
     el('cmpCogVal').textContent = S.cog === null ? '—' : Math.round(S.cog) + '°';
     el('cmpDrift').textContent = d.drift === null ? '—' : (d.drift > 0 ? '+' : (d.drift < 0 ? '−' : '')) + Math.abs(Math.round(d.drift)) + '°';
