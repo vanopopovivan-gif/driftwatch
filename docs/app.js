@@ -1,6 +1,6 @@
-/* Снос судна / DriftWatch — GPS-трекер сноса.
-   Координаты не покидают устройство: никаких fetch/XHR/beacon с геоданными.
-   Весь код локальный, без CDN и внешних шрифтов. */
+/* DriftWatch — ship speed & drift tracker.
+   Coordinates never leave the device: no fetch/XHR/beacon with geodata.
+   Everything is local, no CDN and no external fonts. */
 (function () {
   'use strict';
 
@@ -8,7 +8,8 @@
   var LS_CFG = 'driftwatch.cfg.v1';
   var LS_STARTED = 'driftwatch.started.v1';
 
-  var DRIFT_ALERT_DEG = 5;
+  var KNOTS = 1.94384;   // knots per m/s
+  var MS_TO_KM = 3.6;
 
   var el = function (id) { return document.getElementById(id); };
 
@@ -16,30 +17,26 @@
     running: false,
     watchId: null,
     raw: null,
-    sog: null,          // сглаженная скорость над землёй, м/с
-    cog: null,          // сглаженный COG, градусы
-    cogSource: 'недоступен', // 'gps-heading' | 'gps-track' | 'недоступен'
+    sog: null,          // smoothed speed over ground, m/s
+    cog: null,          // smoothed COG, degrees
+    cogSource: 'unavailable', // 'gps-heading' | 'gps-track' | 'unavailable'
     cogSamples: [],
-    heading: null,      // оценка курса судна, градусы
-    headingSource: 'недоступен',
-    headingRaw: null,   // последнее сырое значение источника
-    gyroOffset: null,   // накопленная поправка гироскопа
+    heading: null,      // estimated vessel course, degrees
+    headingSource: 'unavailable',
+    headingRaw: null,
+    gyroOffset: null,
     lastGyroT: null,
     lastAlpha: null,
-    lastFix: null,      // предыдущая фикса для course made good
-    gpsCmg: null,       // курс по GPS-треку
+    lastFix: null,
+    gpsCmg: null,
     gpsCmgSmooth: null,
     wakeLock: null,
-    alertOn: false,
-    audioCtx: null,
     track: [],
     lastTrackAt: 0,
     distance: 0
   };
 
-  /* ---------------------------------------------------------- утилиты */
-
-  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  /* ---------------------------------------------------------- utilities */
 
   function norm180(a) {
     var x = a % 360;
@@ -61,39 +58,37 @@
     return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
   }
 
-  function loadLS(k, fb) {
-    try { var r = localStorage.getItem(k); return r ? JSON.parse(r) : fb; }
-    catch (e) { return fb; }
-  }
-  function saveLS(k, v) {
-    try { localStorage.setItem(k, JSON.stringify(v)); return true; }
-    catch (e) { return false; }
-  }
+  function knots(ms) { return ms * KNOTS; }
 
-  function bearingBetween(lat1, lon1, lat2, lon2) {
-    var p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
-    var dl = (lon2 - lon1) * Math.PI / 180;
-    var y = Math.sin(dl) * Math.cos(p2);
-    var x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
-    return norm360(Math.atan2(y, x) * 180 / Math.PI);
+  function distBetween(aLat, aLon, bLat, bLon) {
+    var R = 6371000, toRad = Math.PI / 180;
+    var dLat = (bLat - aLat) * toRad, dLon = (bLon - aLon) * toRad;
+    var s = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(aLat * toRad) * Math.cos(bLat * toRad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
   }
 
-  function distBetween(lat1, lon1, lat2, lon2) {
-    var R = 6371000, p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
-    var dp = (lat2 - lat1) * Math.PI / 180, dl = (lon2 - lon1) * Math.PI / 180;
-    var a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
-    return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+  function bearingBetween(aLat, aLon, bLat, bLon) {
+    var toRad = Math.PI / 180;
+    var y = Math.sin((bLon - aLon) * toRad) * Math.cos(bLat * toRad);
+    var x = Math.cos(aLat * toRad) * Math.sin(bLat * toRad) -
+      Math.sin(aLat * toRad) * Math.cos(bLat * toRad) * Math.cos((bLon - aLon) * toRad);
+    return norm360(Math.atan2(y, x) / toRad);
   }
 
-  function knots(ms) { return ms * 1.94384; }
+  function saveLS(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+  }
+  function loadLS(key) {
+    try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; }
+  }
 
-  /* ------------------------------------------------ сглаживание GPS */
+  /* ------------------------------------------------------- speed / COG */
 
-  function smoothSpeed(raw) {
-    if (raw === null || raw === undefined || !isFinite(raw)) return null;
-    if (S.sog === null) { S.sog = raw; return S.sog; }
-    S.sog += 0.35 * (raw - S.sog);
-    return S.sog;
+  function smoothSpeed(v) {
+    if (v === null || v === undefined || !isFinite(v)) return null;
+    if (S.sog === null) return v;
+    return S.sog + (v - S.sog) * 0.35;
   }
 
   function smoothCog(raw) {
@@ -110,26 +105,25 @@
     return deg;
   }
 
-  /* ------------------------------------------------- источники курса */
+  /* ----------------------------------------------------- heading sources */
 
-  // Источник 1: компас (магнитный азимут).
+  // Source 1: compass (magnetic azimuth).
   function onOrientation(ev) {
     var hdg = null;
     if (typeof ev.webkitCompassHeading === 'number' && isFinite(ev.webkitCompassHeading) && ev.webkitCompassHeading >= 0) {
       hdg = norm360(ev.webkitCompassHeading);
     } else if (ev.alpha !== null && ev.alpha !== undefined && isFinite(ev.alpha)) {
-      // absolute=true (Android) — alpha отсчитывается от севера
       hdg = norm360(360 - ev.alpha);
     }
     if (hdg !== null) {
       S.headingRaw = hdg;
       S.lastAlpha = ev.alpha;
-      applyHeading(hdg, 'компас');
+      applyHeading(hdg, 'compass');
       render();
     }
   }
 
-  // Источник 2: гироскоп — угловая скорость по Z, доворот между показаниями компаса.
+  // Source 2: gyroscope — angular rate around Z, used to refine the compass.
   function onMotion(ev) {
     var z = ev.rotationRate && typeof ev.rotationRate.z === 'number' ? ev.rotationRate.z : null;
     if (z === null || !isFinite(z)) return;
@@ -137,13 +131,9 @@
     if (S.lastGyroT === null) { S.lastGyroT = now; return; }
     var dt = Math.min(0.5, (now - S.lastGyroT) / 1000);
     S.lastGyroT = now;
-    // экран: поворот против часовой стрелки = увеличение азимута
     S.gyroOffset = norm360((S.gyroOffset || 0) - z * dt);
-    if (S.headingSource === 'гироскоп' && S.headingRaw !== null) {
-      applyHeading(norm360(S.headingRaw + S.gyroOffset), 'гироскоп');
-    } else if (S.headingRaw !== null) {
-      // компас есть, но доводим показание гироскопом — помечаем как гироскоп+компас
-      applyHeading(norm360(S.headingRaw + S.gyroOffset), 'гироскоп');
+    if (S.headingRaw !== null) {
+      applyHeading(norm360(S.headingRaw + S.gyroOffset), 'gyro');
     }
     render();
   }
@@ -152,14 +142,13 @@
     if (S.heading === null) {
       S.heading = v; S.headingSource = src;
     } else {
-      // мягкое сглаживание, чтобы не плавало
       var d = norm180(v - S.heading);
       S.heading = norm360(S.heading + d * 0.35);
       S.headingSource = src;
     }
   }
 
-  // Источник 3: курс по GPS-треку (course made good).
+  // Source 3: course made good from successive GPS fixes.
   function updateGpsCmg(pos) {
     if (!S.lastFix) { S.lastFix = { lat: pos.lat, lon: pos.lon, t: pos.t }; return; }
     var d = distBetween(S.lastFix.lat, S.lastFix.lon, pos.lat, pos.lon);
@@ -175,23 +164,22 @@
     }
   }
 
-  // Выбор источника курса по приоритету.
   function currentHeading() {
-    if (S.headingSource === 'компас' || S.headingSource === 'гироскоп') {
+    if (S.headingSource === 'compass' || S.headingSource === 'gyro') {
       return { value: S.heading, source: S.headingSource };
     }
-    if (S.gpsCmgSmooth !== null) return { value: S.gpsCmgSmooth, source: 'GPS-трек' };
-    return { value: null, source: 'недоступен' };
+    if (S.gpsCmgSmooth !== null) return { value: S.gpsCmgSmooth, source: 'gps-track' };
+    return { value: null, source: 'unavailable' };
   }
 
   function sourceLabel(src) {
-    if (src === 'компас') return 'курс по компасу';
-    if (src === 'гироскоп') return 'курс по гироскопу (компас + доворот)';
-    if (src === 'GPS-трек') return 'курс по GPS-треку';
-    return 'курс недоступен';
+    if (src === 'compass') return 'compass';
+    if (src === 'gyro') return 'gyro (compass + gyro)';
+    if (src === 'gps-track') return 'GPS track';
+    return 'unavailable';
   }
 
-  /* ------------------------------------------------------ расчёт */
+  /* ------------------------------------------------------------ calc */
 
   function driftState() {
     var h = currentHeading();
@@ -199,31 +187,25 @@
       heading: h.value,
       headingSource: h.source,
       drift: null,
-      cross: null,
-      along: null,
+      cross: null,      // m/s, positive = to starboard
+      along: null,      // m/s, positive = forward
       dir: null,
-      alert: false
+      approx: false
     };
-    if (h.value === null || S.cog === null || S.sog === null) {
-      return out;
-    }
-    if (h.source === 'GPS-трек') {
-      // курс судна по GPS-треку и COG по GPS — снос получится около нуля; показываем, но честно предупреждаем
-      out.approx = true;
-    }
-    var drift = norm180(S.cog - h.value);   // >0: несёт вправо от курса судна
+    if (h.value === null || S.cog === null || S.sog === null) return out;
+    if (h.source === 'gps-track') out.approx = true;
+    var drift = norm180(S.cog - h.value);   // >0: pushed to starboard of the bow
     out.drift = drift;
     var rad = drift * Math.PI / 180;
     out.cross = S.sog * Math.sin(rad);
     out.along = S.sog * Math.cos(rad);
     out.dir = norm360(S.cog);
-    out.alert = Math.abs(drift) >= DRIFT_ALERT_DEG && S.sog >= 0.5;
     return out;
   }
 
-  /* --------------------------------------------------------- трек */
+  /* ---------------------------------------------------------- track */
 
-  function loadTrack() { return loadLS(LS_TRACK, []) || []; }
+  function loadTrack() { return loadLS(LS_TRACK) || []; }
 
   function addTrackPoint(p) {
     S.track.push(p);
@@ -236,8 +218,7 @@
     var pts = S.track;
     el('trackCount').textContent = String(pts.length);
     el('vTrackN').textContent = String(pts.length);
-    el('vDist').textContent = pts.length > 1 ? fmt(S.distance / 1000, 2) : '—';
-    var svg = el('trackSvg');
+    el('vDist').textContent = pts.length > 1 ? fmt(S.distance / 1852, 2) : '—';
     var line = el('trackLine');
     var now = el('trackNow');
     if (pts.length < 2) { line.setAttribute('points', ''); now.setAttribute('cx', '-10'); return; }
@@ -268,12 +249,12 @@
   }
 
   function exportCsv() {
-    if (!S.track.length) { setStatus('Трек пуст — нечего экспортировать.'); return; }
-    var head = ['time', 'lat', 'lon', 'accuracy_m', 'sog_ms', 'sog_kmh', 'sog_kn', 'cog_deg', 'heading_deg', 'heading_source', 'drift_deg', 'cross_ms', 'cross_kmh', 'along_ms'];
+    if (!S.track.length) { setStatus('Track is empty — nothing to export.'); return; }
+    var head = ['time', 'lat', 'lon', 'accuracy_m', 'sog_kn', 'cog_deg', 'heading_deg', 'heading_source', 'drift_deg', 'cross_kn', 'along_kn'];
     var lines = [head.join(';')];
     for (var i = 0; i < S.track.length; i++) {
       var r = S.track[i];
-      lines.push([r.t, r.lat, r.lon, r.acc, r.sogMs, r.sogKmh, r.sogKn, r.cog, r.hdg, r.src, r.drift, r.cross, r.crossKmh, r.along].join(';'));
+      lines.push([r.t, r.lat, r.lon, r.acc, r.sogKn, r.cog, r.hdg, r.src, r.drift, r.crossKn, r.alongKn].join(';'));
     }
     var blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
     var url = URL.createObjectURL(blob);
@@ -281,145 +262,112 @@
     var d = new Date();
     function p(n) { return (n < 10 ? '0' : '') + n; }
     a.href = url;
-    a.download = 'snos-sudna-trek-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + '.csv';
+    a.download = 'driftwatch-track-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + '.csv';
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
-    setStatus('Экспортировано точек трека: ' + S.track.length + '.', 'ok');
+    setStatus('Exported track points: ' + S.track.length + '.', 'ok');
   }
 
-  /* ------------------------------------------ предупреждение о сносе */
+  /* ---------------------------------------------------------- render */
 
-  function beep() {
-    try {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      if (!S.audioCtx) S.audioCtx = new AC();
-      var ctx = S.audioCtx;
-      if (ctx.state === 'suspended') ctx.resume();
-      var osc = ctx.createOscillator();
-      var g = ctx.createGain();
-      osc.type = 'square';
-      osc.frequency.value = 880;
-      g.gain.value = 0.0001;
-      osc.connect(g); g.connect(ctx.destination);
-      var t = ctx.currentTime;
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.18, t + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
-      osc.start(t); osc.stop(t + 0.3);
-    } catch (e) { /* звук недоступен — тихо */ }
-  }
-
-  function vibrate() {
-    try { if (navigator.vibrate) navigator.vibrate([180, 120, 180]); } catch (e) {}
-  }
-
-  function updateAlert(alert) {
-    var changed = (alert !== S.alertOn);
-    S.alertOn = alert;
-    var w = el('driftWarn');
-    var hw = el('hudWarn');
-    if (alert) {
-      w.hidden = false;
-      w.textContent = 'ВНИМАНИЕ: снос больше ' + DRIFT_ALERT_DEG + '° — судно сносит в сторону.';
-      hw.hidden = false;
-      if (changed) { beep(); vibrate(); }
-    } else {
-      if (w.dataset.base) { w.textContent = w.dataset.base; w.hidden = false; }
-      else w.hidden = true;
-      hw.hidden = true;
-    }
-  }
-
-  /* ------------------------------------------------------- рендер */
-
-  function arrow(gid, bearing, len, cls) {
+  function arrow(gid, bearing, len, cls, cx, cy) {
     var g = el(gid);
+    if (!g) return;
+    cx = cx === undefined ? 110 : cx;
+    cy = cy === undefined ? 110 : cy;
     if (bearing === null || !isFinite(bearing)) {
-      g.innerHTML = '<line x1="110" y1="110" x2="110" y2="110" class="' + cls + '"/>';
+      g.innerHTML = '<line x1="' + cx + '" y1="' + cy + '" x2="' + cx + '" y2="' + cy + '" class="' + cls + '"/>';
       return;
     }
     var a = bearing * Math.PI / 180;
     var dx = Math.sin(a) * len, dy = -Math.cos(a) * len;
     g.innerHTML =
-      '<line x1="110" y1="110" x2="' + (110 + dx * 0.85).toFixed(1) + '" y2="' + (110 + dy * 0.85).toFixed(1) + '" class="' + cls + '"/>'
-      + '<polygon points="' + (110 + dx).toFixed(1) + ',' + (110 + dy).toFixed(1) + ' '
-      + (110 + dx * 0.72 + dy * 0.20).toFixed(1) + ',' + (110 + dy * 0.72 - dx * 0.20).toFixed(1) + ' '
-      + (110 + dx * 0.72 - dy * 0.20).toFixed(1) + ',' + (110 + dy * 0.72 + dx * 0.20).toFixed(1) + '" class="' + cls + '"/>';
+      '<line x1="' + cx + '" y1="' + cy + '" x2="' + (cx + dx * 0.85).toFixed(1) + '" y2="' + (cy + dy * 0.85).toFixed(1) + '" class="' + cls + '"/>'
+      + '<polygon points="' + (cx + dx).toFixed(1) + ',' + (cy + dy).toFixed(1) + ' '
+      + (cx + dx * 0.72 + dy * 0.20).toFixed(1) + ',' + (cy + dy * 0.72 - dx * 0.20).toFixed(1) + ' '
+      + (cx + dx * 0.72 - dy * 0.20).toFixed(1) + ',' + (cy + dy * 0.72 + dx * 0.20).toFixed(1) + '" class="' + cls + '"/>';
+  }
+
+  function setNote(text) {
+    var n = el('note');
+    if (!text) { n.hidden = true; n.textContent = ''; return; }
+    n.hidden = false;
+    n.textContent = text;
   }
 
   function render() {
     var raw = S.raw;
     var d = driftState();
 
+    /* position */
     if (!raw) {
-      el('vLat').textContent = '—'; el('vLon').textContent = '—';
-      el('vAcc').textContent = '—'; el('vAlt').textContent = '—';
-      el('vSog').textContent = '—'; el('vSogSub').textContent = 'данные недоступны';
-      el('vCog').textContent = '—'; el('vCogSub').textContent = 'данные недоступны';
+      el('vLat').textContent = '—';
+      el('vLon').textContent = '—';
+      el('vAcc').textContent = '—';
+      el('vAlt').textContent = '—';
       el('vTime').textContent = '—';
     } else {
       el('vLat').textContent = fmt(raw.lat, 6);
       el('vLon').textContent = fmt(raw.lon, 6);
-      el('vAcc').textContent = raw.acc === null ? '—' : Math.round(raw.acc) + ' м';
-      el('vAlt').textContent = raw.alt === null ? '—' : fmt(raw.alt, 1) + ' м';
-      el('vSog').textContent = S.sog === null ? '—' : fmt(S.sog, 2) + ' м/с';
-      el('vSogSub').textContent = S.sog === null ? 'данные недоступны'
-        : fmt(S.sog * 3.6, 1) + ' км/ч · ' + fmt(knots(S.sog), 1) + ' уз';
-      el('vCog').textContent = S.cog === null ? '—' : Math.round(S.cog) + '°';
-      el('vCogSub').textContent = S.cog === null ? 'данные недоступны'
-        : (S.cogSource === 'gps-heading' ? 'курс над землёй по GPS' : 'курс над землёй по GPS-треку');
+      el('vAcc').textContent = raw.acc === null ? '—' : Math.round(raw.acc) + ' m';
+      el('vAlt').textContent = raw.alt === null ? '—' : fmt(raw.alt, 1) + ' m';
       el('vTime').textContent = fmtClock(raw.ts);
     }
-    el('vSat').textContent = 'данные недоступны';
+    el('vSat').textContent = 'no data';
 
-    // курс судна
+    /* speed, knots only */
+    if (S.sog === null) {
+      el('vSog').textContent = '—';
+      el('vSogSub').textContent = 'no data available';
+    } else {
+      el('vSog').textContent = fmt(knots(S.sog), 1);
+      el('vSogSub').textContent = 'speed over ground';
+    }
+    el('vCog').textContent = S.cog === null ? '—' : Math.round(S.cog) + '°';
+    el('vCogSub').textContent = S.cog === null ? 'no data available'
+      : (S.cogSource === 'gps-heading' ? 'from GPS heading' : 'from GPS track');
+
+    /* heading */
     if (d.heading === null) {
       el('vHdg').textContent = '—';
-      el('vHdgSrc').textContent = 'недоступен: разрешите компас и геолокацию';
+      el('vHdgSrc').textContent = 'heading unavailable — allow compass and location';
     } else {
       el('vHdg').textContent = Math.round(d.heading) + '°';
-      el('vHdgSrc').textContent = sourceLabel(d.headingSource);
+      el('vHdgSrc').textContent = d.approx ? 'course from GPS track (approximate)' : 'course from ' + sourceLabel(d.headingSource);
     }
+    el('vSrc').textContent = sourceLabel(d.headingSource);
 
-    // снос
-    var warn = el('driftWarn');
+    /* drift */
     if (d.drift === null) {
       el('vDrift').textContent = '—';
       el('vDriftDir').textContent = '—';
       el('vCross').textContent = '—';
       el('vAlong').textContent = '—';
-      warn.hidden = false;
       if (S.cog === null || S.sog === null) {
-        warn.textContent = 'Нет данных о скорости или курсе над землёй: браузер не отдаёт speed/heading, пока сигнал слабый. Снос посчитать нельзя.';
+        setNote('No speed or track data: the browser is not reporting speed/heading while the signal is weak. Drift cannot be calculated.');
       } else {
-        warn.textContent = 'Снос недоступен без данных о курсе судна: разрешите доступ к компасу (или включите геолокацию) — курс возьмётся из компаса, гироскопа или GPS-трека.';
+        setNote('Drift is unavailable without heading data: allow compass access (or enable location) — the course is then taken from compass, gyroscope or GPS track.');
       }
-      warn.dataset.base = warn.textContent;
     } else {
-      var sign = d.drift > 0 ? '+' : '';
-      el('vDrift').textContent = sign + Math.round(d.drift) + '°';
-      el('vDriftDir').textContent = Math.round(d.dir) + '°';
-      el('vCross').textContent = fmt(Math.abs(d.cross), 2) + ' м/с · ' + fmt(Math.abs(d.cross) * 3.6, 1) + ' км/ч'
-        + (d.cross > 0 ? ' вправо' : (d.cross < 0 ? ' влево' : ''));
-      el('vAlong').textContent = fmt(d.along, 2) + ' м/с · ' + fmt(d.along * 3.6, 1) + ' км/ч'
-        + (d.along > 0 ? ' вперёд' : (d.along < 0 ? ' назад' : ''));
+      var sign = d.drift > 0 ? '+' : (d.drift < 0 ? '−' : '');
+      el('vDrift').textContent = sign + Math.abs(Math.round(d.drift)) + '°';
+      el('vDriftDir').textContent = driftWord(d.drift);
+      var crossKn = knots(Math.abs(d.cross));
+      var crossPct = S.sog > 0 ? Math.round(Math.abs(d.cross) / S.sog * 100) : 0;
+      el('vCross').textContent = fmt(crossKn, 1) + ' kn · ' + crossPct + '%'
+        + (d.cross > 0 ? ' to starboard' : (d.cross < 0 ? ' to port' : ''));
+      el('vAlong').textContent = fmt(knots(Math.abs(d.along)), 1) + ' kn'
+        + (d.along > 0 ? ' forward' : (d.along < 0 ? ' astern' : ''));
       if (S.sog < 0.3) {
-        warn.hidden = false;
-        warn.textContent = 'Скорость почти нулевая (' + fmt(S.sog, 2) + ' м/с): направление сноса определено ненадёжно — дождитесь хода.';
-        warn.dataset.base = warn.textContent;
+        setNote('Speed is nearly zero: the drift direction is unreliable — wait until the ship gets under way.');
       } else if (d.approx) {
-        warn.hidden = false;
-        warn.textContent = 'Курс судна взят по GPS-треку (компас недоступен) — снос получится приблизительным, близким к нулю. Для точного сноса разрешите доступ к компасу.';
-        warn.dataset.base = warn.textContent;
+        setNote('Course is taken from the GPS track (compass unavailable), so the drift is approximate and close to zero. Allow compass access for an accurate drift.');
       } else {
-        warn.hidden = true;
-        warn.dataset.base = '';
+        setNote('');
       }
     }
-    updateAlert(d.alert);
 
-    // стрелки
+    /* arrows */
     var hdgForArrow = d.heading;
     var cogForArrow = S.cog;
     if (el('hullG')) el('hullG').setAttribute('transform', 'rotate(' + (hdgForArrow === null ? 0 : hdgForArrow) + ' 110 110)');
@@ -429,18 +377,32 @@
     if (el('cmpHull')) el('cmpHull').setAttribute('transform', 'rotate(' + (hdgForArrow === null ? 0 : hdgForArrow) + ' 110 110)');
     el('cmpHdg').textContent = d.heading === null ? '—' : Math.round(d.heading) + '°';
     el('cmpCogVal').textContent = S.cog === null ? '—' : Math.round(S.cog) + '°';
-    el('cmpDrift').textContent = d.drift === null ? '—' : (d.drift > 0 ? '+' : '') + Math.round(d.drift) + '°';
+    el('cmpDrift').textContent = d.drift === null ? '—' : (d.drift > 0 ? '+' : (d.drift < 0 ? '−' : '')) + Math.abs(Math.round(d.drift)) + '°';
 
-    // HUD
-    el('hSog').textContent = S.sog === null ? '—' : fmt(S.sog * 3.6, 1);
-    el('hSogU').textContent = S.sog === null ? 'км/ч · уз' : fmt(knots(S.sog), 1) + ' уз';
-    el('hDrift').textContent = d.drift === null ? '—' : (d.drift > 0 ? '+' : '') + Math.round(d.drift) + '°';
+    /* side-by-side pair */
+    arrow('bowArrow', hdgForArrow, 34, 'cogline', 50, 50);
+    arrow('cogArrow', cogForArrow, 34, 'driftline', 50, 50);
+    el('pairHdg').textContent = d.heading === null ? '—' : Math.round(d.heading) + '°';
+    el('pairCog').textContent = S.cog === null ? '—' : Math.round(S.cog) + '°';
+    el('pairAngle').textContent = d.drift === null ? '—' : (d.drift > 0 ? '+' : (d.drift < 0 ? '−' : '')) + Math.abs(Math.round(d.drift)) + '°';
+
+    /* HUD */
+    el('hSog').textContent = S.sog === null ? '—' : fmt(knots(S.sog), 1);
+    el('hSogU').textContent = 'kn';
+    el('hDrift').textContent = d.drift === null ? '—' : (d.drift > 0 ? '+' : (d.drift < 0 ? '−' : '')) + Math.abs(Math.round(d.drift)) + '°';
     el('hHdg').textContent = d.heading === null ? '—' : Math.round(d.heading) + '°';
     el('hCog').textContent = S.cog === null ? '—' : Math.round(S.cog) + '°';
-    el('hudSrc').textContent = 'курс: ' + sourceLabel(d.headingSource);
+    el('hudSrc').textContent = 'heading: ' + sourceLabel(d.headingSource);
   }
 
-  /* ---------------------------------------------------------- GPS */
+  function driftWord(drift) {
+    if (drift === null || drift === undefined) return '—';
+    if (Math.abs(drift) < 0.5) return 'no drift';
+    if (drift > 0) return 'drifting to starboard';
+    return 'drifting to port';
+  }
+
+  /* ------------------------------------------------------------ GPS */
 
   function setStatus(text, cls) {
     var s = el('gpsStatus');
@@ -464,9 +426,8 @@
     S.sog = smoothSpeed(raw.speed);
     if (raw.lat !== null && raw.lon !== null) updateGpsCmg({ lat: raw.lat, lon: raw.lon, t: ts });
     S.cog = smoothCog(raw.heading !== null ? raw.heading : S.gpsCmgSmooth);
-    S.cogSource = (raw.heading !== null) ? 'gps-heading' : (S.gpsCmgSmooth !== null ? 'gps-track' : 'недоступен');
+    S.cogSource = (raw.heading !== null) ? 'gps-heading' : (S.gpsCmgSmooth !== null ? 'gps-track' : 'unavailable');
 
-    // трек: точка раз в 2 секунды
     var now = Date.now();
     if (raw.lat !== null && raw.lon !== null && now - S.lastTrackAt > 2000) {
       S.lastTrackAt = now;
@@ -477,32 +438,29 @@
         t: new Date(ts).toISOString(),
         lat: fmt(raw.lat, 6), lon: fmt(raw.lon, 6),
         acc: raw.acc === null ? '' : Math.round(raw.acc),
-        sogMs: S.sog === null ? '' : fmt(S.sog, 2),
-        sogKmh: S.sog === null ? '' : fmt(S.sog * 3.6, 1),
         sogKn: S.sog === null ? '' : fmt(knots(S.sog), 1),
         cog: S.cog === null ? '' : Math.round(S.cog),
         hdg: dd.heading === null ? '' : Math.round(dd.heading),
         src: dd.headingSource,
         drift: dd.drift === null ? '' : fmt(dd.drift, 1),
-        cross: dd.cross === null ? '' : fmt(dd.cross, 2),
-        crossKmh: dd.cross === null ? '' : fmt(dd.cross * 3.6, 2),
-        along: dd.along === null ? '' : fmt(dd.along, 2)
+        crossKn: dd.cross === null ? '' : fmt(knots(Math.abs(dd.cross)), 1),
+        alongKn: dd.along === null ? '' : fmt(knots(Math.abs(dd.along)), 1)
       });
     }
     render();
   }
 
   function onError(err) {
-    var msg = 'Ошибка GPS: ' + (err && err.message ? err.message : 'неизвестная ошибка');
-    if (err && err.code === 1) msg = 'Доступ к геолокации не выдан. Разрешите его в настройках браузера и нажмите «Включить GPS» ещё раз.';
-    if (err && err.code === 2) msg = 'Сигнал GPS недоступен. Выйдите на открытое место и подождите.';
-    if (err && err.code === 3) msg = 'Превышено время ожидания GPS (15 с). Попробуйте ещё раз на открытом месте.';
+    var msg = 'GPS error: ' + (err && err.message ? err.message : 'unknown error');
+    if (err && err.code === 1) msg = 'Location access denied. Allow it in the browser settings and tap Start GPS again.';
+    if (err && err.code === 2) msg = 'GPS signal unavailable. Move to an open place and wait.';
+    if (err && err.code === 3) msg = 'GPS timed out (15 s). Try again in an open place.';
     setStatus(msg, 'err');
   }
 
   function startGps() {
     if (!('geolocation' in navigator)) {
-      setStatus('Браузер не поддерживает геолокацию. Откройте приложение в Chrome или Safari, а не в Telegram WebView.', 'err');
+      setStatus('This browser does not support geolocation. Open the app in Chrome or Safari, not in an in-app webview.', 'err');
       return;
     }
     if (S.watchId !== null) return;
@@ -511,25 +469,25 @@
         enableHighAccuracy: true, timeout: 15000, maximumAge: 1000
       });
       S.running = true;
-      el('gpsBtn').textContent = 'Выключить GPS';
+      el('gpsBtn').textContent = 'Stop GPS';
       el('gpsBtn').classList.add('on');
-      setStatus('GPS включён, идёт поиск спутников…');
+      setStatus('GPS on, looking for satellites…');
       saveLS(LS_STARTED, true);
       requestWakeLock();
     } catch (e) {
-      setStatus('Не удалось запустить GPS: ' + (e && e.message ? e.message : 'ошибка'), 'err');
+      setStatus('Could not start GPS: ' + (e && e.message ? e.message : 'error'), 'err');
     }
   }
 
   function stopGps() {
     if (S.watchId !== null) { navigator.geolocation.clearWatch(S.watchId); S.watchId = null; }
     S.running = false;
-    el('gpsBtn').textContent = 'Включить GPS';
+    el('gpsBtn').textContent = 'Start GPS';
     el('gpsBtn').classList.remove('on');
-    setStatus('GPS выключен.');
+    setStatus('GPS off.');
   }
 
-  /* ------------------------------------------------ компас/гироскоп */
+  /* ------------------------------------------------- compass / gyroscope */
 
   function startSensors() {
     window.addEventListener('deviceorientationabsolute', onOrientation, true);
@@ -537,7 +495,7 @@
     window.addEventListener('devicemotion', onMotion, true);
   }
 
-  // iOS 16.4+: запрос разрешения на компас возможен только из обработчика жеста.
+  // iOS 16.4+: compass permission can only be requested from a user gesture.
   function requestMotionPermission() {
     var DOE = window.DeviceOrientationEvent;
     if (DOE && typeof DOE.requestPermission === 'function') {
@@ -550,7 +508,7 @@
     return Promise.resolve(true);
   }
 
-  /* ------------------------------------------------------- wakelock */
+  /* -------------------------------------------------------- wakelock */
 
   function requestWakeLock() {
     if (!('wakeLock' in navigator)) return;
@@ -558,30 +516,21 @@
     navigator.wakeLock.request('screen').then(function (lock) {
       S.wakeLock = lock;
       el('wakeBtn').hidden = false;
-      lock.addEventListener('release', function () { S.wakeLock = null; el('wakeBtn').hidden = true; });
+      el('wakeBtn').textContent = 'Screen on';
+      lock.addEventListener('release', function () {
+        S.wakeLock = null;
+        el('wakeBtn').hidden = true;
+      });
     }).catch(function () {});
   }
 
-  /* ------------------------------------------------------ HUD-режим */
-
   function setHud(on) {
-    var hud = el('hud');
-    hud.hidden = !on;
-    document.body.classList.toggle('hud-mode', on);
-    el('hudBtn').textContent = on ? 'Обычный вид' : 'HUD';
-    if (on) {
-      if (document.documentElement.requestFullscreen) {
-        document.documentElement.requestFullscreen().catch(function () {});
-      }
-      if (screen.orientation && screen.orientation.lock) {
-        screen.orientation.lock('landscape').catch(function () {});
-      }
-    } else if (document.fullscreenElement && document.exitFullscreen) {
-      document.exitFullscreen().catch(function () {});
-    }
+    el('hud').hidden = !on;
+    el('main').hidden = on;
+    if (on) requestWakeLock();
   }
 
-  /* ---------------------------------------------------------- init */
+  /* ----------------------------------------------------------- init */
 
   function init() {
     S.track = loadTrack();
@@ -593,17 +542,16 @@
 
     el('gpsBtn').addEventListener('click', function () {
       if (S.running) { stopGps(); return; }
-      // жест пользователя: разрешаем и геолокацию, и компас
       requestMotionPermission();
       startGps();
     });
     el('exportBtn').addEventListener('click', exportCsv);
     el('clearBtn').addEventListener('click', function () {
-      if (!S.track.length) { setStatus('Трек и так пуст.'); return; }
+      if (!S.track.length) { setStatus('Track is already empty.'); return; }
       S.track = []; S.distance = 0;
       saveLS(LS_TRACK, []);
       renderTrack();
-      setStatus('Трек очищен.', 'ok');
+      setStatus('Track cleared.', 'ok');
     });
     el('hudBtn').addEventListener('click', function () { setHud(el('hud').hidden); });
     el('hudClose').addEventListener('click', function () { setHud(false); });
@@ -618,33 +566,30 @@
     renderTrack();
     render();
 
-    // PWA: service worker для офлайна
+    // PWA: service worker for offline use
     if ('serviceWorker' in navigator && window.isSecureContext) {
       navigator.serviceWorker.register('sw.js').catch(function () {});
     }
 
-    // Автозапуск, если разрешение геолокации уже было выдано.
+    // Auto-start if location permission was already granted.
     var secure = (window.isSecureContext !== false);
     if (!secure) {
-      setStatus('Для GPS нужен защищённый адрес (https). Откройте приложение по ссылке https://.', 'err');
+      setStatus('GPS needs a secure address (https). Open the app via the https link.', 'err');
       return;
     }
     if (navigator.permissions && navigator.permissions.query) {
       navigator.permissions.query({ name: 'geolocation' }).then(function (p) {
-        if (p.state === 'granted') {
-          requestMotionPermission();
+        if (p && p.state === 'granted') {
+          startSensors();
           startGps();
-        } else {
-          setStatus('Нажмите «Включить GPS» — браузер спросит разрешение. Дальше приложение запускается само.');
         }
-      }).catch(function () {
-        setStatus('Нажмите «Включить GPS», чтобы разрешить геолокацию.');
-      });
-    } else {
-      setStatus('Нажмите «Включить GPS», чтобы разрешить геолокацию.');
+      }).catch(function () {});
     }
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-  else init();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
 })();

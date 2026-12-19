@@ -1,5 +1,5 @@
 /* Service worker: офлайн-оболочка. Геоданные никуда не отправляются. */
-const CACHE = 'driftwatch-v1';
+const CACHE = 'driftwatch-v2';
 
 const SHELL = [
   './',
