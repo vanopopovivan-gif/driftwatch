@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Снос судна — DriftWatch</title>
+<meta name="description" content="GPS-трекер судна: скорость и курс над землёй, автоматический курс судна (компас/гироскоп/GPS) и расчёт сноса. Данные не покидают телефон.">
+<meta name="theme-color" content="#071620">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Снос судна">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 40 40" width="26" height="26" aria-hidden="true">
+          <circle cx="20" cy="20" r="16" fill="none" stroke="#06232a" stroke-width="2"/>
+          <polygon points="20,8 24,20 20,18 16,20" fill="#06232a"/>
+        </svg>
+      </span>
+      <div>
+        <div class="brand-name">Снос судна</div>
+        <div class="brand-sub">DriftWatch · GPS-трекер сноса</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="hudBtn" class="chip" type="button">HUD</button>
+      <button id="wakeBtn" class="chip" type="button" hidden>Экран горит</button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="card gps-card">
+      <button id="gpsBtn" class="big-btn" type="button">Включить GPS</button>
+      <div id="gpsStatus" class="status" role="status" aria-live="polite">Запуск…</div>
+      <div class="row-btns">
+        <button id="exportBtn" class="small-btn" type="button">Экспорт трека (CSV)</button>
+        <button id="clearBtn" class="small-btn" type="button">Очистить трек</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Текущий замер</h2>
+      <div class="grid">
+        <div class="cell"><div class="k">Широта</div><div class="v" id="vLat">—</div></div>
+        <div class="cell"><div class="k">Долгота</div><div class="v" id="vLon">—</div></div>
+        <div class="cell"><div class="k">Точность GPS</div><div class="v" id="vAcc">—</div></div>
+        <div class="cell"><div class="k">Высота</div><div class="v" id="vAlt">—</div></div>
+        <div class="cell wide"><div class="k">Скорость над землёй (SOG)</div><div class="v big" id="vSog">—</div><div class="sub" id="vSogSub">данные недоступны</div></div>
+        <div class="cell wide"><div class="k">Курс над землёй (COG)</div><div class="v big" id="vCog">—</div><div class="sub" id="vCogSub">данные недоступны</div></div>
+        <div class="cell wide"><div class="k">Курс судна</div><div class="v big" id="vHdg">—</div><div class="sub" id="vHdgSrc">недоступен</div></div>
+        <div class="cell"><div class="k">Время метки</div><div class="v small" id="vTime">—</div></div>
+        <div class="cell"><div class="k">Спутники</div><div class="v small" id="vSat">данные недоступны</div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Снос (drift)</h2>
+      <div class="drift-wrap">
+        <svg id="driftSvg" viewBox="0 0 220 220" class="drift-svg" role="img" aria-label="Схема сноса">
+          <circle cx="110" cy="110" r="96" class="ring"/>
+          <circle cx="110" cy="110" r="72" class="ring2"/>
+          <g class="cardinal">
+            <text x="110" y="22" text-anchor="middle">С</text>
+            <text x="110" y="208" text-anchor="middle">Ю</text>
+            <text x="204" y="116" text-anchor="middle">В</text>
+            <text x="16" y="116" text-anchor="middle">З</text>
+          </g>
+          <g id="cogG"><line x1="110" y1="110" x2="110" y2="110" class="cogline"/></g>
+          <g id="hullG"><polygon points="110,52 123,88 116,81 116,108 104,108 104,81 97,88" class="hull"/></g>
+          <g id="driftG"><line x1="110" y1="110" x2="110" y2="110" class="driftline"/></g>
+          <circle cx="110" cy="110" r="4.5" class="hub"/>
+          <text x="110" y="196" text-anchor="middle" class="legend">зелёный — курс судна, оранжевый — фактический путь</text>
+        </svg>
+        <div class="drift-nums">
+          <div class="cell"><div class="k">Угол сноса</div><div class="v big" id="vDrift">—</div></div>
+          <div class="cell"><div class="k">Куда сносит</div><div class="v" id="vDriftDir">—</div></div>
+          <div class="cell"><div class="k">Поперечная (бок)</div><div class="v" id="vCross">—</div></div>
+          <div class="cell"><div class="k">Продольная (вдоль)</div><div class="v" id="vAlong">—</div></div>
+        </div>
+      </div>
+      <div id="driftWarn" class="warn" hidden></div>
+    </section>
+
+    <section class="card">
+      <h2>Пройденный путь <span id="trackCount" class="count">0</span></h2>
+      <svg id="trackSvg" viewBox="0 0 300 180" class="track-svg" role="img" aria-label="Карта трека">
+        <rect x="0" y="0" width="300" height="180" class="trackbg"/>
+        <polyline id="trackLine" points="" class="trackline"/>
+        <circle id="trackNow" cx="-10" cy="-10" r="5" class="tracknow"/>
+      </svg>
+      <div class="grid">
+        <div class="cell"><div class="k">Пройдено, км (прибл.)</div><div class="v" id="vDist">—</div></div>
+        <div class="cell"><div class="k">Записей в треке</div><div class="v" id="vTrackN">0</div></div>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <p>Координаты не отправляются на сервер: всё считается в браузере на этом телефоне. Работает офлайн.</p>
+    </footer>
+  </main>
+
+  <!-- HUD-режим -->
+  <div id="hud" class="hud" hidden>
+    <div class="hud-top">
+      <span class="hud-brand">Снос судна</span>
+      <span id="hudSrc" class="hud-src">курс: недоступен</span>
+    </div>
+    <div class="hud-main">
+      <div class="hud-item"><div class="hud-k">SOG</div><div class="hud-v" id="hSog">—</div><div class="hud-u" id="hSogU">км/ч · уз</div></div>
+      <div class="hud-item"><div class="hud-k">СНОС</div><div class="hud-v" id="hDrift">—</div><div class="hud-u">угол</div></div>
+      <div class="hud-item"><div class="hud-k">КУРС</div><div class="hud-v" id="hHdg">—</div><div class="hud-u">судно</div></div>
+      <div class="hud-item"><div class="hud-k">COG</div><div class="hud-v" id="hCog">—</div><div class="hud-u">над землёй</div></div>
+    </div>
+    <div class="hud-bottom">
+      <div id="hudWarn" class="hud-warn" hidden>СНОС БОЛЬШЕ 5°</div>
+      <button id="hudClose" class="chip" type="button">Выйти из HUD</button>
+    </div>
+  </div>
+
+  <!-- компас-экран -->
+  <section class="card" id="compassCard">
+    <h2>Компас-экран</h2>
+    <p class="hint">Стрелка «курс судна» — куда идёт судно, стрелка «фактический путь» — куда реально несёт. Расхождение стрелок и есть снос.</p>
+    <div id="compassWrap" class="compass-wrap">
+      <svg id="compassSvg" viewBox="0 0 220 220" class="drift-svg" role="img" aria-label="Компас">
+        <circle cx="110" cy="110" r="96" class="ring"/>
+        <circle cx="110" cy="110" r="60" class="ring2"/>
+        <g class="cardinal">
+          <text x="110" y="22" text-anchor="middle">С</text>
+          <text x="110" y="208" text-anchor="middle">Ю</text>
+          <text x="204" y="116" text-anchor="middle">В</text>
+          <text x="16" y="116" text-anchor="middle">З</text>
+        </g>
+        <g id="cmpHull"><polygon points="110,48 126,96 118,86 118,120 102,120 102,86 94,96" class="hull"/></g>
+        <g id="cmpCogArrow"><line x1="110" y1="110" x2="110" y2="110" class="cogline"/></g>
+        <circle cx="110" cy="110" r="4.5" class="hub"/>
+      </svg>
+      <div class="compass-legend">
+        <div><span class="swatch sw-hull"></span> курс судна: <b id="cmpHdg">—</b></div>
+        <div><span class="swatch sw-cog"></span> фактический путь (COG): <b id="cmpCogVal">—</b></div>
+        <div><span class="swatch sw-drift"></span> снос: <b id="cmpDrift">—</b></div>
+      </div>
+    </div>
+  </section>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>
